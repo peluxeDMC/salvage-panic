@@ -96,3 +96,41 @@ jobs:
         with:
           name: SalvagePanic-debug-apk
           path: build/android/SalvagePanic.apk
+
+  build-windows:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    env:
+      GODOT_VERSION: 4.3-stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Descargar Godot y plantillas
+        run: |
+          mkdir -p $HOME/godot && cd $HOME/godot
+          curl -L -o godot.zip https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_linux.x86_64.zip
+          curl -L -o templates.tpz https://github.com/godotengine/godot/releases/download/${GODOT_VERSION}/Godot_v${GODOT_VERSION}_export_templates.tpz
+          unzip -q godot.zip
+          mv Godot_v${GODOT_VERSION}_linux.x86_64 godot-bin
+          chmod +x godot-bin
+          unzip -q templates.tpz -d templates_tmp
+          TEMPLATES_DIR=$HOME/.local/share/godot/export_templates/4.3.stable
+          mkdir -p $TEMPLATES_DIR
+          mv templates_tmp/templates/* $TEMPLATES_DIR/
+
+      - name: Ajustar preset Windows
+        run: |
+          sed -i '/^\[preset\.0\.options\]/a application/modify_resources=false' export_presets.cfg
+          sed -n '/^\[preset\.0\.options\]/,/^\[preset\.1\]/p' export_presets.cfg
+
+      - name: Exportar Windows
+        run: |
+          mkdir -p build/windows
+          $HOME/godot/godot-bin --headless --import || true
+          $HOME/godot/godot-bin --headless --verbose --export-release "Windows" build/windows/SalvagePanic.exe
+          ls -la build/windows
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: SalvagePanic-windows
+          path: build/windows/SalvagePanic.exe
