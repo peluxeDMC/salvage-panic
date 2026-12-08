@@ -2,8 +2,8 @@ extends Node3D
 # SALVAGE PANIC: RUTA 51 - cooperativo online de 1 a 4 jugadores.
 # Conduce un camion de plataforma 51 millas hasta el Area 51: busca casas y coches,
 # vende en los pueblos, mejora el camion y defiendete de aliens y monstruos gigantes.
-# PC: WASD mover | E o ESPACIO accion | F o clic izq. disparar | SHIFT correr | B tienda | M mic | ESC menu | flechas: camara
-# Movil: stick izquierdo | botones ACCION / DISPARO / CORRER | arrastra a la derecha para girar la camara
+# PC: WASD mover | E o ESPACIO accion | F o clic izq. disparar | SHIFT correr | Q esquivar | B tienda | M mic | ESC menu | clic der. girar camara, rueda o +/- zoom, flechas girar/inclinar
+# Movil: stick izquierdo | botones ACCION / DISPARO / CORRER | arrastra a la derecha para girar la camara (2 dedos: zoom)
 
 const PORT := 7777
 const UPM := 80.0
@@ -12,6 +12,10 @@ const START_Z := 60.0
 const GATE_Z := 4140.0
 const TOWN_R := 48.0
 const DAY_LEN := 260.0
+const CAM_PITCH_MIN := 0.08
+const CAM_PITCH_MAX := 1.4
+const CAM_DIST_MIN := 3.0
+const CAM_DIST_MAX := 45.0
 const VOICE_RATE := 16000
 const SAVE_PATH := "user://ruta51_save.cfg"
 const SETTINGS_PATH := "user://ruta51_settings.cfg"
@@ -24,6 +28,7 @@ const M_Z := 3
 const M_HP := 4
 const M_MHP := 5
 const M_ANG := 6
+const M_WIND := 7
 
 const TOWNS := [
 	{"name": "Villa Maíz", "mile": 0, "mult": 1.0},
@@ -54,10 +59,10 @@ const LOOT_W := {
 	2: [15, 15, 15, 10, 25, 20]}
 
 const MON := {
-	0: {"name": "Gris", "hp": 40.0, "spd": 4.3, "dmg": 9.0, "reach": 1.9, "cd": 1.0},
-	1: {"name": "Rápido", "hp": 24.0, "spd": 7.6, "dmg": 7.0, "reach": 1.8, "cd": 0.8},
-	2: {"name": "Gigante", "hp": 560.0, "spd": 3.2, "dmg": 34.0, "reach": 5.0, "cd": 1.6},
-	3: {"name": "JEFE DEL ÁREA 51", "hp": 6500.0, "spd": 2.8, "dmg": 48.0, "reach": 7.0, "cd": 1.8}}
+	0: {"name": "Gris", "hp": 40.0, "spd": 4.3, "dmg": 9.0, "reach": 1.9, "cd": 1.0, "rad": 0.45, "wind": 0.45},
+	1: {"name": "Rápido", "hp": 24.0, "spd": 7.6, "dmg": 7.0, "reach": 1.8, "cd": 0.8, "rad": 0.4, "wind": 0.28},
+	2: {"name": "Gigante", "hp": 560.0, "spd": 3.2, "dmg": 34.0, "reach": 5.0, "cd": 1.6, "rad": 1.5, "wind": 0.9},
+	3: {"name": "JEFE DEL ÁREA 51", "hp": 6500.0, "spd": 2.8, "dmg": 48.0, "reach": 7.0, "cd": 1.8, "rad": 2.2, "wind": 0.8}}
 
 const UP_KEYS := ["engine", "tank", "armor", "eff", "boots", "dmg", "vest", "deal"]
 const UPS := {
@@ -143,7 +148,18 @@ var pflash := {}
 var stick_idx := -1
 var stick_c := Vector2.ZERO
 var stick_vec := Vector2.ZERO
-var cam_idx := -1
+var cam_pitch := 0.49
+var cam_dist := 19.0
+var cam_zoom_t := 19.0
+var cam_touch := {}
+var pinch_d := 0.0
+var slam_t := 9.0
+var slam_charge := 0.0
+var storm_t := 0.0
+var storm_next := 90.0
+var ob_grid := {}
+var town_seen := -1
+var boss_raged := false
 var tbtn := {}
 var act_latch := 0.0
 # audio
@@ -188,7 +204,7 @@ func _ready() -> void:
 
 # ---------- ESTADO Y NUMEROS ----------
 func _default_state() -> Dictionary:
-	return {"seed": 1, "loop": 0, "phase": 0, "tod": 0.30, "money": 0, "kills": 0, "boss": 0,
+	return {"seed": 1, "loop": 0, "phase": 0, "tod": 0.30, "storm": 0.0, "money": 0, "kills": 0, "boss": 0,
 		"truck": {"z": START_Z, "v": 0.0, "fuel": 100.0, "fmax": 100.0, "hp": 100.0, "hmax": 100.0,
 			"cargo": 0, "drv": 0, "cp": 0},
 		"players": {}, "mons": [], "items": [], "spots": PackedByteArray(),
@@ -302,53 +318,96 @@ func _save_last_code(code: String) -> void:
 	cf.save(SETTINGS_PATH)
 
 # ---------- MENU Y CONEXION ----------
+
 func _build_menu() -> void:
 	ui = CanvasLayer.new()
 	ui.layer = 3
 	add_child(ui)
-	var dim := ColorRect.new()
-	dim.color = Color(0, 0, 0, 0.45)
-	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
-	ui.add_child(dim)
+	var bg := ColorRect.new()
+	bg.color = Color(0.03, 0.05, 0.08, 0.9)
+	bg.set_anchors_preset(Control.PRESET_FULL_RECT)
+	ui.add_child(bg)
+	var margin := MarginContainer.new()
+	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 28)
+	ui.add_child(margin)
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	margin.add_child(scroll)
 	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	ui.add_child(center)
+	center.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	scroll.add_child(center)
 	var box := VBoxContainer.new()
-	box.custom_minimum_size = Vector2(660, 0)
-	box.add_theme_constant_override("separation", 10)
+	box.custom_minimum_size = Vector2(minf(640.0, _vp().x - 56.0), 0)
+	box.add_theme_constant_override("separation", 14)
 	center.add_child(box)
+
 	var t := Label.new()
-	t.text = "SALVAGE PANIC: RUTA 51"
-	t.add_theme_font_size_override("font_size", 54)
+	t.text = "SALVAGE PANIC"
+	t.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	t.add_theme_font_size_override("font_size", 56)
+	t.add_theme_color_override("font_color", Color("ffe066"))
 	box.add_child(t)
-	var s := Label.new()
-	s.text = "Conduce el camión 51 millas hasta el Área 51. Busca botín, véndelo en los pueblos y sobrevive a los aliens."
-	s.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	s.add_theme_font_size_override("font_size", 20)
-	box.add_child(s)
+	var st := Label.new()
+	st.text = "RUTA 51  ·  De Villa Maíz al Área 51"
+	st.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	st.add_theme_font_size_override("font_size", 22)
+	st.add_theme_color_override("font_color", Color("6bff8a"))
+	box.add_child(st)
+
+	var howp := PanelContainer.new()
+	box.add_child(howp)
+	var howv := VBoxContainer.new()
+	howv.add_theme_constant_override("separation", 6)
+	howp.add_child(howv)
+	var how_title := Label.new()
+	how_title.text = "CÓMO JUGAR"
+	how_title.add_theme_font_size_override("font_size", 20)
+	how_title.add_theme_color_override("font_color", Color("ffe066"))
+	howv.add_child(how_title)
+	for line in [
+		"1. Sube al camión y conduce hasta el Área 51 (51 millas).",
+		"2. Busca botín en casas, coches y paradas (flecha amarilla): mantén ACCIÓN.",
+		"3. Vende la carga en los pueblos, repostar y mejorar en la TIENDA.",
+		"4. Aguanta la noche, los aliens y las tormentas. Derrota al jefe para ganar.",
+	]:
+		var l := Label.new()
+		l.text = line
+		l.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		l.add_theme_font_size_override("font_size", 17)
+		howv.add_child(l)
+
 	ip_edit = LineEdit.new()
 	ip_edit.placeholder_text = "Código de sala (ABCDE-FGHJK) o IP"
-	ip_edit.add_theme_font_size_override("font_size", 28)
+	ip_edit.add_theme_font_size_override("font_size", 26)
+	ip_edit.custom_minimum_size = Vector2(0, 56)
 	ip_edit.text = _load_last_code()
 	box.add_child(ip_edit)
-	var defs := [["UNIRSE A LA PARTIDA DE UN AMIGO", _join, 26, 72],
-		["CREAR PARTIDA (soy el host)", _host.bind(false), 26, 72],
-		["NUEVA PARTIDA (borra el progreso)", _host.bind(true), 20, 50]]
+
+	var defs := [["UNIRSE A LA PARTIDA DE UN AMIGO", _join, 24, 68],
+		["CREAR PARTIDA (soy el host)", _host.bind(false), 24, 68],
+		["NUEVA PARTIDA (borra el progreso)", _host.bind(true), 18, 52]]
 	for b in defs:
 		var btn := Button.new()
 		btn.text = b[0]
 		btn.custom_minimum_size = Vector2(0, int(b[3]))
 		btn.add_theme_font_size_override("font_size", int(b[2]))
+		btn.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 		btn.pressed.connect(b[1])
 		box.add_child(btn)
+
 	var tips := Label.new()
 	tips.text = "El host crea la partida y comparte su CÓDIGO (sale en pantalla). El otro jugador lo escribe arriba y pulsa UNIRSE. Si no conecta: abre el puerto UDP 7777 en el router, o usad Tailscale/ZeroTier y escribid la IP."
 	tips.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	tips.add_theme_font_size_override("font_size", 16)
-	tips.add_theme_color_override("font_color", Color("b8c0d0"))
+	tips.add_theme_font_size_override("font_size", 15)
+	tips.add_theme_color_override("font_color", Color("9aa6bd"))
 	box.add_child(tips)
 	msg = Label.new()
-	msg.add_theme_font_size_override("font_size", 22)
+	msg.add_theme_font_size_override("font_size", 20)
+	msg.add_theme_color_override("font_color", Color("ff9a9a"))
 	msg.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(msg)
 
@@ -511,6 +570,11 @@ func _on_connected() -> void:
 func _enter_game() -> void:
 	in_game = true
 	uid = multiplayer.get_unique_id()
+	cam_pitch = 0.63
+	cam_dist = 13.6
+	cam_zoom_t = 13.6
+	banner_text = "Sube al camión (ACCIÓN junto a la cabina) y busca botín en casas y coches"
+	banner_until = _now() + 9.0
 	ui.hide()
 	_setup_mic()
 	shop_open = true
@@ -630,7 +694,7 @@ func _layout() -> Dictionary:
 	var vp := _vp()
 	return {"act": Vector2(vp.x - 150, vp.y - 130), "fire": Vector2(vp.x - 330, vp.y - 90),
 		"spr": Vector2(vp.x - 135, vp.y - 300), "mic": Vector2(vp.x - 55, 190),
-		"menu": Vector2(vp.x - 55, 270), "shop": Vector2(vp.x - 55, 350)}
+		"menu": Vector2(vp.x - 55, 270), "shop": Vector2(vp.x - 55, 350), "dodge": Vector2(vp.x - 330, vp.y - 230)}
 
 func _ui_blocking() -> bool:
 	return shop.visible or info_layer.visible or over_layer.visible
@@ -661,9 +725,16 @@ func _input(e: InputEvent) -> void:
 				shop_open = false
 			elif _shop_ok():
 				shop_open = true
+	var wb := e as InputEventMouseButton
+	if wb and wb.pressed and not _ui_blocking():
+		if wb.button_index == MOUSE_BUTTON_WHEEL_UP:
+			_zoom(0.88)
+		elif wb.button_index == MOUSE_BUTTON_WHEEL_DOWN:
+			_zoom(1.0 / 0.88)
 	var mm := e as InputEventMouseMotion
 	if mm and (mm.button_mask & MOUSE_BUTTON_MASK_RIGHT) != 0:
 		cam_yaw -= mm.relative.x * 0.005
+		cam_pitch = clampf(cam_pitch + mm.relative.y * 0.004, CAM_PITCH_MIN, CAM_PITCH_MAX)
 	if not mobile:
 		return
 	var lay := _layout()
@@ -671,7 +742,9 @@ func _input(e: InputEvent) -> void:
 	if tch:
 		var p := tch.position
 		if tch.pressed:
-			if p.distance_to(lay.mic) < 46.0:
+			if _ui_blocking():
+				pass
+			elif p.distance_to(lay.mic) < 46.0:
 				_toggle_mic()
 			elif p.distance_to(lay.menu) < 46.0:
 				_toggle_info()
@@ -687,25 +760,41 @@ func _input(e: InputEvent) -> void:
 				tbtn[tch.index] = "fire"
 			elif p.distance_to(lay.spr) < 64.0:
 				tbtn[tch.index] = "spr"
+			elif p.distance_to(lay.dodge) < 56.0:
+				tbtn[tch.index] = "dodge"
 			elif p.x < _vp().x * 0.45:
 				stick_idx = tch.index
 				stick_c = p
 				stick_vec = Vector2.ZERO
 			else:
-				cam_idx = tch.index
+				cam_touch[tch.index] = p
 		else:
 			tbtn.erase(tch.index)
 			if tch.index == stick_idx:
 				stick_idx = -1
 				stick_vec = Vector2.ZERO
-			if tch.index == cam_idx:
-				cam_idx = -1
+			cam_touch.erase(tch.index)
+			pinch_d = 0.0
 	var drg := e as InputEventScreenDrag
 	if drg:
 		if drg.index == stick_idx:
 			stick_vec = ((drg.position - stick_c) / 100.0).limit_length(1.0)
-		elif drg.index == cam_idx:
-			cam_yaw -= drg.relative.x * 0.006
+		elif cam_touch.has(drg.index):
+			cam_touch[drg.index] = drg.position
+			if cam_touch.size() >= 2:
+				var vals: Array = cam_touch.values()
+				var fa: Vector2 = vals[0]
+				var fb: Vector2 = vals[1]
+				var dd := fa.distance_to(fb)
+				if pinch_d > 0.0 and dd > 1.0:
+					_zoom(pinch_d / dd)
+				pinch_d = dd
+			else:
+				cam_yaw -= drg.relative.x * 0.006
+				cam_pitch = clampf(cam_pitch + drg.relative.y * 0.005, CAM_PITCH_MIN, CAM_PITCH_MAX)
+
+func _zoom(f: float) -> void:
+	cam_zoom_t = clampf(cam_zoom_t * f, CAM_DIST_MIN, CAM_DIST_MAX)
 
 func _read_input() -> Dictionary:
 	var blocked := _ui_blocking()
@@ -713,6 +802,7 @@ func _read_input() -> Dictionary:
 	var act := _k(KEY_E) or _k(KEY_SPACE)
 	var fire := _k(KEY_F)
 	var spr := _k(KEY_SHIFT)
+	var dodge := _k(KEY_Q)
 	if not mobile and Input.is_mouse_button_pressed(MOUSE_BUTTON_LEFT) and not blocked:
 		fire = true
 	if mobile:
@@ -722,16 +812,18 @@ func _read_input() -> Dictionary:
 		act = act or held.has("act") or _now() < act_latch
 		fire = fire or held.has("fire")
 		spr = spr or held.has("spr")
+		dodge = dodge or held.has("dodge")
 	if blocked:
 		raw = Vector2.ZERO
 		act = false
 		fire = false
 		spr = false
+		dodge = false
 	raw = raw.limit_length(1.0)
 	var f := Vector2(-sin(cam_yaw), cos(cam_yaw))
 	var r := Vector2(-f.y, f.x)
 	var dir := f * (-raw.y) + r * raw.x
-	return {"dir": dir, "thr": -raw.y, "act": act, "fire": fire, "spr": spr}
+	return {"dir": dir, "thr": -raw.y, "act": act, "fire": fire, "spr": spr, "dodge": dodge}
 
 func _physics_process(delta: float) -> void:
 	if not in_game:
@@ -762,8 +854,8 @@ func _add_player(id: int) -> void:
 	var tz: float = state.truck.z
 	state.players[id] = {"pos": Vector2(-0.9 + float(idx % 2) * 1.8, tz - 1.8 + floorf(idx / 2.0) * 2.2),
 		"hp": _pmaxhp(), "dn": false, "cl": idx % 4, "ix": idx, "it": -1, "pr": 0.0,
-		"seat": false, "ang": 0.0, "st": 1.0, "rv": 0.0}
-	pex[id] = {"prev": false, "inv": 0.0, "fcd": 0.0, "tgt": -1}
+		"seat": false, "ang": 0.0, "st": 1.0, "rv": 0.0, "dg": 0.0, "dv": Vector2.ZERO}
+	pex[id] = {"prev": false, "inv": 0.0, "fcd": 0.0, "tgt": -1, "dodge": 0.0, "dprev": false}
 
 func _simulate(delta: float) -> void:
 	if int(state.phase) != 0:
@@ -773,6 +865,7 @@ func _simulate(delta: float) -> void:
 	_sim_players(delta)
 	_sim_monsters(delta)
 	_sim_spawn(delta)
+	_sim_storm(delta)
 	_sim_checks()
 
 func _sim_truck(delta: float) -> void:
@@ -810,7 +903,7 @@ func _sim_truck(delta: float) -> void:
 	var dz := nz - old_z
 	tk.z = nz
 	tk.v = v
-	tk.fuel = maxf(0.0, float(tk.fuel) - _fuel_use() * (v / 7.0) * delta)
+	tk.fuel = maxf(0.0, float(tk.fuel) - _fuel_use() * (v / 7.0) * delta * (1.0 + 0.5 * float(state.get("storm", 0.0))))
 	for id in state.players:
 		var p2: Dictionary = state.players[id]
 		if p2.seat:
@@ -888,6 +981,7 @@ func _sim_players(delta: float) -> void:
 		x.prev = act
 		x.inv = maxf(0.0, float(x.inv) - delta)
 		x.fcd = maxf(0.0, float(x.fcd) - delta)
+		x.dodge = maxf(0.0, float(x.dodge) - delta)
 		if p.dn:
 			p.pr = 0.0
 			continue
@@ -928,6 +1022,7 @@ func _sim_players(delta: float) -> void:
 						x.tgt = sid
 						p.pr = 0.0
 					searching = true
+					_alert_mons(p.pos, 15.0)
 					var need := 1.8
 					if int(p.cl) == 3:
 						need = 0.9
@@ -969,6 +1064,20 @@ func _sim_players(delta: float) -> void:
 			var np: Vector2 = p.pos
 			np += dir * spd * delta
 			np.x = clampf(np.x, -70.0, 70.0)
+
+			np.y = clampf(np.y, 4.0, zmax)
+			var dodge_now := bool(inp.get("dodge", false))
+			if dodge_now and not bool(x.dprev) and float(p.dg) <= 0.0 and float(p.st) >= 0.25 and not searching:
+				var dvec: Vector2 = dir if dir.length() > 0.15 else Vector2(-sin(float(p.ang)), -cos(float(p.ang)))
+				p.dv = dvec.normalized()
+				p.dg = 0.35
+				p.st = float(p.st) - 0.25
+				x.dodge = 0.35
+			x.dprev = dodge_now
+			if float(p.dg) > 0.0:
+				np += p.dv * 9.0 * delta
+				p.dg = maxf(0.0, float(p.dg) - delta)
+			np = _push_out(np, 0.4)
 			np.y = clampf(np.y, 4.0, zmax)
 			p.pos = np
 			if dir.length() > 0.15:
@@ -1004,7 +1113,7 @@ func _shoot(id: int, p: Dictionary, x: Dictionary) -> void:
 		var m: Array = mons[i]
 		if float(m[M_HP]) <= 0.0:
 			continue
-		var d := pos.distance_to(Vector2(float(m[M_X]), float(m[M_Z])))
+		var d := pos.distance_to(Vector2(float(m[M_X]), float(m[M_Z]))) - float(MON[int(m[M_T])].rad)
 		if d < best:
 			best = d
 			bi = i
@@ -1020,7 +1129,7 @@ func _shoot(id: int, p: Dictionary, x: Dictionary) -> void:
 func _hurt_player(id: int, dmg: float) -> void:
 	var p: Dictionary = state.players[id]
 	var x: Dictionary = pex[id]
-	if float(x.inv) > 0.0:
+	if float(x.inv) > 0.0 or float(x.dodge) > 0.0:
 		return
 	x.inv = 0.4
 	p.hp = float(p.hp) - dmg
@@ -1117,6 +1226,56 @@ func _on_mon_death(m: Array) -> void:
 		fx_r.rpc("win", Vector2.ZERO, 0, 0, "¡Derrotaste al jefe del Área 51!")
 		_save()
 
+
+func _add_ob(rc: Rect2) -> void:
+	var k := int(floorf((rc.position.y + rc.size.y * 0.5) / 20.0))
+	if not ob_grid.has(k):
+		ob_grid[k] = []
+	ob_grid[k].append(rc)
+
+func _push_rect(p: Vector2, r: float, rc: Rect2) -> Vector2:
+	var c := Vector2(clampf(p.x, rc.position.x, rc.end.x), clampf(p.y, rc.position.y, rc.end.y))
+	var d := p - c
+	var dl := d.length()
+	if dl >= r:
+		return p
+	if dl < 0.0001:
+		var dxl := p.x - rc.position.x
+		var dxr := rc.end.x - p.x
+		var dyt := p.y - rc.position.y
+		var dyb := rc.end.y - p.y
+		var mn := minf(minf(dxl, dxr), minf(dyt, dyb))
+		if mn == dxl:
+			return Vector2(rc.position.x - r, p.y)
+		if mn == dxr:
+			return Vector2(rc.end.x + r, p.y)
+		if mn == dyt:
+			return Vector2(p.x, rc.position.y - r)
+		return Vector2(p.x, rc.end.y + r)
+	return c + d / dl * r
+
+# empuja un circulo (radio r) fuera de casas, coches, tienda y, opcionalmente, del camion
+func _push_out(pos: Vector2, r: float, with_truck: bool = false) -> Vector2:
+	var p := pos
+	var k0 := floori((pos.y - 10.0) / 20.0)
+	var k1 := floori((pos.y + 10.0) / 20.0)
+	for k in range(k0, k1 + 1):
+		if ob_grid.has(k):
+			for ob in ob_grid[k]:
+				p = _push_rect(p, r, ob)
+	if with_truck:
+		var tz: float = state.truck.z
+		p = _push_rect(p, r, Rect2(Vector2(-1.8, tz - 3.2), Vector2(3.6, 11.0)))
+	return p
+
+# los disparos y pasos cerca de un monstruo lo despiertan
+func _alert_mons(pos: Vector2, r: float) -> void:
+	for m in state.mons:
+		if pos.distance_to(Vector2(float(m[M_X]), float(m[M_Z]))) < r:
+			var ex = mex.get(int(m[M_ID]))
+			if ex != null:
+				ex["hunt"] = 4.0
+
 func _spawn_mon(t: int, pos: Vector2) -> void:
 	var st: Dictionary = MON[t]
 	seq += 1
@@ -1124,8 +1283,8 @@ func _spawn_mon(t: int, pos: Vector2) -> void:
 	if t == 3:
 		prog = 0.0
 	var hp := float(st.hp) * (1.0 + 0.9 * prog) * (1.0 + 0.35 * float(state.loop))
-	state.mons.append([seq, t, pos.x, pos.y, hp, hp, 0.0])
-	mex[seq] = {"cd": randf_range(0.2, 1.0)}
+	state.mons.append([seq, t, pos.x, pos.y, hp, hp, 0.0, 0.0])
+	mex[seq] = {"cd": randf_range(0.2, 1.0), "wind": 0.0, "hunt": 0.0, "wp": pos, "wt": randf_range(0.5, 3.0)}
 
 func _sim_monsters(delta: float) -> void:
 	var tk: Dictionary = state.truck
@@ -1145,7 +1304,8 @@ func _sim_monsters(delta: float) -> void:
 			mex.erase(int(dead[M_ID]))
 			mons.remove_at(i)
 		i -= 1
-	var night := 1.0 - _daylight()
+	var night := maxf(1.0 - _daylight(), 0.7 * float(state.get("storm", 0.0)))
+	var aggro := 16.0 + 14.0 * night
 	var z_lo := tz - 3.0
 	var z_hi := tz + 7.6
 	for idx in mons.size():
@@ -1154,6 +1314,9 @@ func _sim_monsters(delta: float) -> void:
 		var st: Dictionary = MON[t]
 		var ex: Dictionary = mex[int(m[M_ID])]
 		ex.cd = maxf(0.0, float(ex.cd) - delta)
+		ex.hunt = maxf(0.0, float(ex.hunt) - delta)
+		if t == 3:
+			ex.hunt = 999.0
 		var pos := Vector2(float(m[M_X]), float(m[M_Z]))
 		var tp_id := 0
 		var best := 1.0e9
@@ -1167,28 +1330,66 @@ func _sim_monsters(delta: float) -> void:
 				tp_id = id
 		var truck_pt := Vector2(clampf(pos.x, -1.7, 1.7), clampf(pos.y, z_lo, z_hi))
 		var d_truck := pos.distance_to(truck_pt)
-		var go_truck := tp_id == 0 or best > 38.0 or (t >= 2 and d_truck < 26.0)
-		var tgt := truck_pt
-		if not go_truck:
-			tgt = state.players[tp_id].pos
-		var dist := pos.distance_to(tgt)
+		var mode := 0
+		var tgt := pos
 		var spd := float(st.spd) * (1.0 + 0.12 * night)
+		if t == 3 and boss_raged:
+			spd *= 1.35
+		if tp_id != 0 and (best < aggro or float(ex.hunt) > 0.0) and not (t >= 2 and d_truck < 26.0):
+			mode = 1
+			tgt = state.players[tp_id].pos
+			if best < aggro:
+				ex.hunt = 5.0
+		elif absf(pos.y - tz) < 30.0 and absf(pos.x) < 28.0:
+			mode = 2
+			tgt = truck_pt
+		if mode == 0:
+			# deambular sin perseguir a nadie
+			spd *= 0.35
+			ex.wt = float(ex.wt) - delta
+			if float(ex.wt) <= 0.0 or pos.distance_to(ex.wp) < 0.8:
+				ex.wp = Vector2(clampf(pos.x + randf_range(-9.0, 9.0), -30.0, 30.0), pos.y + randf_range(-9.0, 9.0))
+				ex.wt = randf_range(2.0, 4.0)
+			tgt = ex.wp
+		var dist := pos.distance_to(tgt)
 		if dist > float(st.reach) * 0.8:
 			var step := (tgt - pos).normalized() * spd * delta
 			pos += step
 			m[M_ANG] = atan2(-step.x, -step.y)
-		if dist <= float(st.reach) and float(ex.cd) <= 0.0:
-			ex.cd = float(st.cd)
-			if go_truck:
-				var tdmg := float(st.dmg) * (1.0 if t >= 2 else 0.35)
-				tk.hp = float(tk.hp) - tdmg
-				fx_r.rpc("tdmg", Vector2(pos.x, tz), 0, 0, "")
-			else:
-				_hurt_player(tp_id, float(st.dmg) * (1.0 + 0.15 * float(state.loop)))
+		# separacion entre monstruos (no se apilan)
+		for oi in mons.size():
+			if oi == idx:
+				continue
+			var o: Array = mons[oi]
+			var sep := pos - Vector2(float(o[M_X]), float(o[M_Z]))
+			var sl := sep.length()
+			var min_d := float(st.rad) + float(MON[int(o[M_T])].rad)
+			if sl < min_d and sl > 0.001:
+				pos += sep / sl * (min_d - sl) * 0.5
+		pos = _push_out(pos, float(st.rad), true)
 		m[M_X] = pos.x
 		m[M_Z] = pos.y
-		# embestida del camion
-		if v > 2.0 and absf(pos.x) < 2.7 and pos.y > tz + 4.5 and pos.y < tz + 9.0:
+		# ataque con aviso: primero se prepara (windup) y luego golpea
+		var dist2 := pos.distance_to(tgt)
+		if mode != 0 and dist2 <= float(st.reach) and float(ex.cd) <= 0.0 and float(ex.wind) <= 0.0:
+			ex.wind = float(st.wind)
+		if float(ex.wind) > 0.0:
+			if mode == 0:
+				ex.wind = 0.0
+			else:
+				ex.wind = float(ex.wind) - delta
+				if float(ex.wind) <= 0.0:
+					ex.wind = 0.0
+					ex.cd = float(st.cd)
+					if dist2 <= float(st.reach) * 1.3:
+						if mode == 2:
+							tk.hp = float(tk.hp) - float(st.dmg) * (1.0 if t >= 2 else 0.35)
+							fx_r.rpc("tdmg", Vector2(pos.x, tz), 0, 0, "")
+						else:
+							_hurt_player(tp_id, float(st.dmg) * (1.0 + 0.15 * float(state.loop)))
+		m[M_WIND] = float(ex.wind)
+		# embestida del camion: los pequeños mueren, los grandes pierden vida
+		if v > 2.0 and absf(pos.x) < 1.7 + float(st.rad) and pos.y > tz + 4.5 and pos.y < tz + 9.0:
 			if t <= 1:
 				m[M_HP] = 0.0
 			else:
@@ -1196,15 +1397,68 @@ func _sim_monsters(delta: float) -> void:
 				tk.hp = float(tk.hp) - 3.0 * delta
 				v = minf(v, 2.2)
 				tk.v = v
-	# el jefe invoca esbirros
 	if int(state.boss) == 1:
-		minion_t -= delta
-		if minion_t <= 0.0:
-			minion_t = 7.0
-			for m2 in mons:
-				if int(m2[M_T]) == 3 and mons.size() < 16:
-					for k in 2:
-						_spawn_mon(0, Vector2(float(m2[M_X]) + randf_range(-5.0, 5.0), float(m2[M_Z]) + randf_range(-5.0, 5.0)))
+		_boss_tick(delta)
+
+func _boss_tick(delta: float) -> void:
+	var mons: Array = state.mons
+	var boss: Array = []
+	for m2 in mons:
+		if int(m2[M_T]) == 3 and float(m2[M_HP]) > 0.0:
+			boss = m2
+			break
+	if boss.is_empty():
+		return
+	var bpos := Vector2(float(boss[M_X]), float(boss[M_Z]))
+	if not boss_raged and float(boss[M_HP]) < float(boss[M_MHP]) * 0.5:
+		boss_raged = true
+		fx_r.rpc("banner", Vector2.ZERO, 0, 0, "¡EL JEFE SE ENFURECE! Ataca más rápido")
+	minion_t -= delta
+	if minion_t <= 0.0:
+		minion_t = 6.0 if boss_raged else 8.0
+		if mons.size() < 18:
+			for _i in 2:
+				_spawn_mon(0, bpos + Vector2(randf_range(-5.0, 5.0), randf_range(-5.0, 5.0)))
+	slam_t -= delta
+	if slam_t <= 0.0 and slam_charge <= 0.0:
+		slam_charge = 1.2 if boss_raged else 1.8
+		slam_t = 6.0 if boss_raged else 9.0
+		fx_r.rpc("banner", Vector2.ZERO, 0, 0, "¡EL JEFE PREPARA UN PISOTÓN! ¡Aléjate del camión!")
+	if slam_charge > 0.0:
+		slam_charge -= delta
+		if slam_charge <= 0.0:
+			_slam(bpos, 1.4 if boss_raged else 1.0)
+
+func _slam(bpos: Vector2, k: float) -> void:
+	var tk: Dictionary = state.truck
+	var tz: float = tk.z
+	var rad := 13.0
+	fx_r.rpc("boom", bpos, 3, 0, "")
+	for id in state.players:
+		var p: Dictionary = state.players[id]
+		if p.dn or p.seat:
+			continue
+		if bpos.distance_to(p.pos) < rad:
+			_hurt_player(id, 40.0 * k)
+	if bpos.distance_to(Vector2(0.0, tz)) < rad + 2.0:
+		tk.hp = float(tk.hp) - 45.0 * k
+		tk.v = minf(float(tk.v), 3.0)
+		fx_r.rpc("tdmg", Vector2(0.0, tz), 0, 0, "")
+
+
+func _sim_storm(delta: float) -> void:
+	if float(state.get("storm", 0.0)) > 0.0:
+		storm_t -= delta
+		if storm_t <= 0.0:
+			state.storm = 0.0
+			storm_next = randf_range(70.0, 130.0)
+			fx_r.rpc("banner", Vector2.ZERO, 0, 0, "La tormenta de arena se aleja")
+	else:
+		storm_next -= delta
+		if storm_next <= 0.0 and _town_near(float(state.truck.z)) < 0:
+			state.storm = 1.0
+			storm_t = 35.0
+			fx_r.rpc("banner", Vector2.ZERO, 0, 0, "¡TORMENTA DE ARENA! Se ve menos, gastáis más gasolina y salen más aliens")
 
 func _sim_spawn(delta: float) -> void:
 	spawn_t -= delta
@@ -1212,7 +1466,7 @@ func _sim_spawn(delta: float) -> void:
 		return
 	var tk: Dictionary = state.truck
 	var tz: float = tk.z
-	var night := 1.0 - _daylight()
+	var night := maxf(1.0 - _daylight(), 0.7 * float(state.get("storm", 0.0)))
 	var prog := _progress()
 	spawn_t = lerpf(4.2, 1.4, night) * lerpf(1.0, 0.55, prog) * randf_range(0.8, 1.2)
 	if _town_near(tz) >= 0:
@@ -1363,9 +1617,19 @@ func _reset_run(fresh: bool) -> void:
 		p.pr = 0.0
 		p.seat = false
 		p.rv = 0.0
+		p.dg = 0.0
 	state.phase = 0
 	state.cause = ""
 	spawn_t = 4.0
+	boss_spawned = false
+	state.boss = 0
+	minion_t = 4.0
+	slam_t = 9.0
+	slam_charge = 0.0
+	storm_t = 0.0
+	storm_next = 90.0
+	state.storm = 0.0
+	boss_raged = false
 	_save()
 
 # ---------- MATERIALES Y FORMAS ----------
@@ -1529,6 +1793,7 @@ func _place_spot(g: Dictionary, rng: RandomNumberGenerator, zp: float, side: flo
 		g.hbc.append(Color.from_hsv(rng.randf(), rng.randf_range(0.1, 0.35), rng.randf_range(0.65, 0.9)))
 		g.hr.append(_xf(Vector3(w + 0.8, 1.9, d + 0.8), Vector3(cx, 4.1, zp)))
 		g.hrc.append(Color.from_hsv(rng.randf_range(0.0, 0.1), 0.5, rng.randf_range(0.3, 0.5)))
+		_add_ob(Rect2(Vector2(cx - w * 0.5, zp - d * 0.5), Vector2(w, d)))
 		spots.append({"id": id, "pos": Vector2(door, zp), "t": 0})
 	elif typ == 1:
 		var cx2 := side * rng.randf_range(7.4, 9.0)
@@ -1536,6 +1801,7 @@ func _place_spot(g: Dictionary, rng: RandomNumberGenerator, zp: float, side: flo
 		g.cb.append(_xf(Vector3(2.0, 0.9, 4.3), Vector3(cx2, 0.65, zp), yaw))
 		g.cbc.append(Color.from_hsv(rng.randf(), 0.6, 0.55))
 		g.cc.append(_xf(Vector3(1.7, 0.7, 2.1), Vector3(cx2, 1.4, zp), yaw))
+		_add_ob(Rect2(Vector2(cx2 - 1.1, zp - 2.3), Vector2(2.2, 4.6)))
 		spots.append({"id": id, "pos": Vector2(cx2, zp), "t": 1})
 	else:
 		var door2 := side * rng.randf_range(11.0, 14.0)
@@ -1544,6 +1810,7 @@ func _place_spot(g: Dictionary, rng: RandomNumberGenerator, zp: float, side: flo
 		g.sbc.append(Color("c97b2e"))
 		g.sa.append(_xf(Vector3(5.4, 0.25, 5.4), Vector3(cx3 - side * 1.2, 3.1, zp)))
 		g.sac.append(Color("a83232"))
+		_add_ob(Rect2(Vector2(cx3 - 2.2, zp - 1.9), Vector2(4.4, 3.8)))
 		spots.append({"id": id, "pos": Vector2(door2, zp), "t": 2})
 
 func _build_scenery(sd: int) -> void:
@@ -1554,6 +1821,7 @@ func _build_scenery(sd: int) -> void:
 	var rng := RandomNumberGenerator.new()
 	rng.seed = sd
 	spots = []
+	ob_grid = {}
 	var z0 := -140.0
 	var z1 := GATE_Z + 340.0
 	var zc := (z0 + z1) * 0.5
@@ -1693,6 +1961,7 @@ func _build_town(ti: int) -> void:
 	scenery.add_child(glab)
 	# tienda
 	scenery.add_child(_mi(_box(Vector3(12.0, 4.2, 8.0)), _mat(Color("b9a37a")), Vector3(gx - 4.0, 2.1, z - 8.0)))
+	_add_ob(Rect2(Vector2(gx - 10.0, z - 12.0), Vector2(12.0, 8.0)))
 	scenery.add_child(_mi(_box(Vector3(12.6, 0.4, 8.6)), _mat(Color("7a3b2b")), Vector3(gx - 4.0, 4.4, z - 8.0)))
 	var slab := _label("TIENDA", 60, Color("ffffff"))
 	slab.position = Vector3(gx - 4.0, 5.6, z - 8.0)
@@ -1829,12 +2098,26 @@ func _build_truck() -> void:
 	smoke.emitting = false
 	truck_node.add_child(smoke)
 
+
 func _make_player(idx: int) -> Node3D:
 	var col: Color = COLORS[idx % 4]
 	var n := Node3D.new()
-	var body := _mi(_cap(0.32, 1.25), _mat(col), Vector3(0, 0.72, 0))
+	var body := _mi(_cap(0.3, 0.9), _mat(col), Vector3(0, 0.8, 0))
 	n.add_child(body)
-	n.add_child(_mi(_sph(0.26), _mat(Color("f1c9a5")), Vector3(0, 1.5, 0)))
+	n.add_child(_mi(_sph(0.24), _mat(Color("f1c9a5")), Vector3(0, 1.5, 0)))
+	var legs: Array = []
+	var arms: Array = []
+	for s in [-1.0, 1.0]:
+		var hip := Node3D.new()
+		hip.position = Vector3(s * 0.16, 0.62, 0)
+		hip.add_child(_mi(_box(Vector3(0.18, 0.6, 0.2)), _mat(Color("2b3142")), Vector3(0, -0.3, 0)))
+		n.add_child(hip)
+		legs.append(hip)
+		var sh := Node3D.new()
+		sh.position = Vector3(s * 0.38, 1.28, 0)
+		sh.add_child(_mi(_box(Vector3(0.16, 0.6, 0.16)), _mat(col.darkened(0.15)), Vector3(0, -0.3, 0)))
+		n.add_child(sh)
+		arms.append(sh)
 	n.add_child(_mi(_box(Vector3(0.12, 0.12, 0.6)), _mat(Color("22252d")), Vector3(0.25, 1.0, -0.35)))
 	var ring := _mi(_tor(0.5, 0.58), _mat(col, 0.6), Vector3(0, 0.04, 0))
 	n.add_child(ring)
@@ -1853,7 +2136,7 @@ func _make_player(idx: int) -> Node3D:
 	tag.position = Vector3(0, 2.75, 0)
 	n.add_child(tag)
 	n.set_meta("p", {"body": body, "talk": talk, "flash": flash, "acc": acc, "carry": carry,
-		"tag": tag, "col": col, "cl": -1, "item": -2})
+		"tag": tag, "col": col, "cl": -1, "item": -2, "legs": legs, "arms": arms})
 	return n
 
 func _set_class_vis(meta: Dictionary, cl: int) -> void:
@@ -1900,6 +2183,7 @@ func _make_item(kind: int) -> Node3D:
 			n.add_child(_mi(_cyl(0.26, 0.0, 0.5), _mat(Color("6bff8a"), 1.6), Vector3(0, 0.25, 0)))
 	return n
 
+
 func _make_monster(t: int) -> Node3D:
 	var n := Node3D.new()
 	var sc := 1.0
@@ -1921,27 +2205,40 @@ func _make_monster(t: int) -> Node3D:
 	var root := Node3D.new()
 	root.scale = Vector3(sc, sc, sc)
 	n.add_child(root)
-	root.add_child(_mi(_cap(0.28, 1.0), _mat(col), Vector3(0, 0.6, 0)))
-	root.add_child(_mi(_sph(0.38, 0.62), _mat(col.lightened(0.12)), Vector3(0, 1.38, 0)))
-	for ex in [-0.16, 0.16]:
-		root.add_child(_mi(_sph(0.11), _mat(eye, 1.5 if t >= 1 else 0.0), Vector3(ex, 1.42, -0.3)))
-	for ax in [-0.42, 0.42]:
-		root.add_child(_mi(_box(Vector3(0.1, 0.6, 0.1)), _mat(col.darkened(0.2)), Vector3(ax, 0.75, -0.1)))
+	root.add_child(_mi(_cap(0.28, 0.9), _mat(col), Vector3(0, 0.8, 0)))
+	var head := Node3D.new()
+	head.position = Vector3(0, 1.5, 0)
+	root.add_child(head)
+	head.add_child(_mi(_sph(0.36, 0.6), _mat(col.lightened(0.12))))
+	for ox in [-0.15, 0.15]:
+		head.add_child(_mi(_sph(0.1), _mat(eye, 1.5 if t >= 1 else 0.0), Vector3(ox, 0.05, -0.3)))
+	var arms: Array = []
+	var legs: Array = []
+	for s in [-1.0, 1.0]:
+		var sh := Node3D.new()
+		sh.position = Vector3(s * 0.36, 1.2, 0)
+		sh.add_child(_mi(_box(Vector3(0.14, 0.7, 0.14)), _mat(col.darkened(0.2)), Vector3(0, -0.35, 0)))
+		root.add_child(sh)
+		arms.append(sh)
+		var hip := Node3D.new()
+		hip.position = Vector3(s * 0.18, 0.5, 0)
+		hip.add_child(_mi(_box(Vector3(0.16, 0.56, 0.16)), _mat(col.darkened(0.3)), Vector3(0, -0.28, 0)))
+		root.add_child(hip)
+		legs.append(hip)
 	if t >= 2:
 		for k in 5:
-			var sp := _mi(_cyl(0.0, 0.12, 0.5), _mat(col.darkened(0.4)), Vector3(-0.3 + float(k) * 0.15, 1.0 + float(k % 2) * 0.2, 0.32))
-			sp.rotation_degrees = Vector3(40, 0, 0)
-			root.add_child(sp)
+			var sp := _mi(_cyl(0.0, 0.12, 0.5), _mat(col.darkened(0.4)), Vector3(-0.3 + float(k) * 0.15, 0.3 + float(k % 2) * 0.1, 0.0))
+			head.add_child(sp)
 	if t == 3:
-		root.add_child(_mi(_sph(0.2), _mat(Color("ff2fd0"), 2.0), Vector3(0, 0.8, -0.28)))
+		root.add_child(_mi(_sph(0.2), _mat(Color("ff2fd0"), 2.0), Vector3(0, 0.9, -0.28)))
 		for hx in [-0.25, 0.25]:
-			root.add_child(_mi(_cyl(0.0, 0.1, 0.6), _mat(Color("e8d8b0")), Vector3(hx, 1.85, 0)))
+			head.add_child(_mi(_cyl(0.0, 0.1, 0.6), _mat(Color("e8d8b0")), Vector3(hx, 0.45, 0)))
 	var lab: Label3D = null
 	if t >= 2:
 		lab = _label("", 44 if t == 2 else 60, Color("ff8080"))
 		lab.position = Vector3(0, 1.9 * sc + 0.5, 0)
 		n.add_child(lab)
-	n.set_meta("m", {"root": root, "label": lab, "t": t})
+	n.set_meta("m", {"root": root, "head": head, "label": lab, "t": t, "arms": arms, "legs": legs})
 	return n
 
 # ---------- VISTA (estado -> nodos 3D) ----------
@@ -2001,8 +2298,17 @@ func _update_view(delta: float) -> void:
 		n.rotation.y = lerp_angle(n.rotation.y, float(p.ang), kr)
 		var body: MeshInstance3D = meta.body
 		var moving := Vector2(dv.x, dv.z).length() > 0.04
-		body.position.y = 0.3 if down else 0.72 + (0.05 * absf(sin(t * 12.0)) if moving and not seat else 0.0)
+		body.position.y = 0.3 if down else 0.8 + (0.05 * absf(sin(t * 12.0)) if moving and not seat else 0.0)
+
 		body.rotation_degrees.x = 90.0 if down else 0.0
+		var sw := 0.7 * sin(t * 11.0 + float(id)) if (moving and not seat and not down) else 0.0
+		var pl_legs: Array = meta.legs
+		var pl_arms: Array = meta.arms
+		pl_legs[0].rotation.x = sw
+		pl_legs[1].rotation.x = -sw
+		pl_arms[0].rotation.x = -sw * 0.7
+		pl_arms[1].rotation.x = sw * 0.7
+
 		body.material_override = _mat(Color("777777")) if down else _mat(meta.col)
 		var talk: MeshInstance3D = meta.talk
 		talk.visible = talking.get(id, 0.0) > t
@@ -2031,6 +2337,12 @@ func _update_view(delta: float) -> void:
 		if not state.players.has(id):
 			pnodes[id].queue_free()
 			pnodes.erase(id)
+	for vid in voice_players.keys():
+		if not state.players.has(vid):
+			voice_players[vid].queue_free()
+			voice_players.erase(vid)
+			voices.erase(vid)
+
 	# monstruos
 	var seen := {}
 	for m in state.mons:
@@ -2047,13 +2359,23 @@ func _update_view(delta: float) -> void:
 		var mmeta: Dictionary = mn.get_meta("m")
 		mn.position = mn.position.lerp(mp, k)
 		mn.rotation.y = lerp_angle(mn.rotation.y, float(m[M_ANG]), kr)
-		var sc := 1.0
+		var msc := 1.0
 		if mt == 2:
-			sc = 3.2
+			msc = 3.2
 		elif mt == 3:
-			sc = 5.5
+			msc = 5.5
+		var wind := float(m[M_WIND])
 		var root: Node3D = mmeta.root
-		root.position.y = 0.08 * sc * absf(sin(t * 8.0 + float(mid)))
+		var pump := 1.0 + (0.12 * sin(t * 30.0) if wind > 0.0 else 0.0)
+		root.scale = Vector3(msc, msc, msc) * pump
+		root.position.y = 0.06 * msc * absf(sin(t * 8.0 + float(mid)))
+		var swing := 0.6 * sin(t * 9.0 + float(mid))
+		var m_arms: Array = mmeta.arms
+		var m_legs: Array = mmeta.legs
+		for li in 2:
+			var side := -1.0 if li == 0 else 1.0
+			m_legs[li].rotation.x = swing * side
+			m_arms[li].rotation.x = -1.6 if wind > 0.0 else -swing * side * 0.6
 		var lab = mmeta.label
 		if lab != null:
 			lab.text = "%s %d" % [str(MON[mt].name), int(float(m[M_HP]))]
@@ -2109,10 +2431,11 @@ func _update_env(_delta: float) -> void:
 	var night_c := Color("0b1020")
 	var dusk := Color("e8895a")
 	var sunset := clampf(1.0 - absf(d - 0.4) * 3.0, 0.0, 1.0)
-	var sky := night_c.lerp(day_c, d).lerp(dusk, sunset * 0.55)
+	var storm := float(state.get("storm", 0.0))
+	var sky := night_c.lerp(day_c, d).lerp(dusk, sunset * 0.55).lerp(Color("b08a5a"), 0.6 * storm)
 	env.background_color = sky
 	env.fog_light_color = sky
-	env.fog_density = 0.004 + 0.009 * night
+	env.fog_density = 0.004 + 0.009 * night + 0.03 * storm
 	env.ambient_light_color = Color("2a3560").lerp(Color("c8d8ff"), d)
 	env.ambient_light_energy = lerpf(0.45, 0.85, d)
 	sun.light_energy = lerpf(0.05, 1.0, d)
@@ -2124,19 +2447,17 @@ func _update_env(_delta: float) -> void:
 
 func _update_camera(delta: float) -> void:
 	var focus := Vector3(0, 0, truck_z)
-	var dist := 17.0
-	var hgt := 9.0
 	if in_game:
-		dist = 11.0
-		hgt = 8.0
 		var mn: Node3D = pnodes.get(uid)
 		if mn != null:
 			focus = mn.position
 	else:
 		cam_yaw += delta * 0.12
 	cam_focus = cam_focus.lerp(focus, 1.0 - exp(-8.0 * delta))
+	cam_dist = lerpf(cam_dist, cam_zoom_t, 1.0 - exp(-10.0 * delta))
+	var off := Vector3(sin(cam_yaw) * cos(cam_pitch), sin(cam_pitch), -cos(cam_yaw) * cos(cam_pitch)) * cam_dist
 	var jitter := Vector3(randf_range(-1.0, 1.0), randf_range(-1.0, 1.0), 0.0) * shake * 0.02
-	cam.position = cam_focus + Vector3(sin(cam_yaw) * dist, hgt, -cos(cam_yaw) * dist) + jitter
+	cam.position = cam_focus + off + jitter
 	cam.look_at(cam_focus + Vector3(0, 1.3, 0), Vector3.UP)
 
 func _popup3(text: String, pos: Vector3, col: Color, size: int) -> void:
@@ -2407,6 +2728,11 @@ func _ctx_hint() -> String:
 		return "Estás en un pueblo: abre la TIENDA para vender, repostar y mejorar"
 	return "Busca casas, coches y paradas (flecha amarilla) · Conduce hasta el Área 51"
 
+
+func _panel(x: float, y: float, w: float, h: float) -> void:
+	hud.draw_rect(Rect2(x, y, w, h), Color(0.04, 0.05, 0.08, 0.62))
+	hud.draw_rect(Rect2(x, y, w, 2.0), Color(1, 1, 1, 0.14))
+
 func _draw_hud() -> void:
 	if not in_game:
 		return
@@ -2416,59 +2742,75 @@ func _draw_hud() -> void:
 	var now := _now()
 	if hurt_flash > 0.0:
 		hud.draw_rect(Rect2(Vector2.ZERO, vp), Color(0.8, 0.05, 0.05, 0.32 * hurt_flash))
-	# ruta
-	var bw := 560.0
-	var bx := (vp.x - bw) * 0.5
+	var storm := float(state.get("storm", 0.0))
 	var prog := _progress()
-	_bar(bx, 34, bw, 14, prog, Color("6bff8a"))
+	# barra de ruta arriba: marcas de pueblos y posicion del camion
+	var rw := vp.x - 24.0
+	hud.draw_rect(Rect2(12.0, 10.0, rw, 12.0), Color(0, 0, 0, 0.5))
+	hud.draw_rect(Rect2(12.0, 10.0, rw * prog, 12.0), Color("6bff8a"))
 	for i in TOWNS.size():
-		hud.draw_rect(Rect2(bx + bw * float(TOWNS[i].mile) / float(MILES) - 2.0, 29, 4, 24), Color("ffe066"))
-	hud.draw_rect(Rect2(bx + bw - 4.0, 27, 7, 28), Color("ff5d5d"))
-	_tc("MILLA %.1f / %d" % [prog * float(MILES), MILES], 26, 20, Color.WHITE)
-	# camion
-	var fr := float(tk.fuel) / float(tk.fmax)
-	var hr := float(tk.hp) / float(tk.hmax)
-	_bar(bx, 62, 272, 16, fr, Color("ff9a3c") if fr > 0.2 else Color("ff3b30"))
-	_bar(bx + 288.0, 62, 272, 16, hr, Color("ff5d5d"))
-	_t("GASOLINA %d" % int(float(tk.fuel)), Vector2(bx + 6, 76), 14, Color.WHITE)
-	_t("CAMIÓN %d" % int(float(tk.hp)), Vector2(bx + 294, 76), 14, Color.WHITE)
-	if float(tk.fuel) <= 0.0:
-		_tc("¡SIN GASOLINA! Busca bidones rojos o repostar en un pueblo", 108, 24, Color("ff5d5d"))
-	# jefe
-	if int(state.boss) == 1:
-		for m in state.mons:
-			if int(m[M_T]) == 3:
-				_bar(bx, 90, bw, 16, float(m[M_HP]) / float(m[M_MHP]), Color("ff2fd0"))
-				_tc("JEFE DEL ÁREA 51", 104, 18, Color.WHITE)
-	# estado del jugador
+		var tx := 12.0 + rw * float(TOWNS[i].mile) / float(MILES)
+		hud.draw_rect(Rect2(tx - 2.0, 6.0, 4.0, 20.0), Color("ffffff") if i <= int(tk.cp) else Color("ffe066"))
+	hud.draw_rect(Rect2(12.0 + rw - 3.0, 4.0, 6.0, 24.0), Color("ff5d5d"))
+	# panel izquierdo: jugador, gasolina y camion
+	_panel(12.0, 40.0, 290.0, 190.0)
 	if me != null:
 		var cname := str(CLASSES[int(me.cl)].name)
-		_t(cname.to_upper(), Vector2(20, 30), 22, COLORS[int(me.ix) % 4])
-		_bar(20, 40, 240, 16, float(me.hp) / _pmaxhp(), Color("6bff8a"))
-		_bar(20, 60, 240, 8, float(me.st), Color("5dafff"))
+		_t(cname.to_upper(), Vector2(24, 64), 20, COLORS[int(me.ix) % 4])
+		_bar(24, 70, 266, 12, float(me.hp) / _pmaxhp(), Color("6bff8a"))
+		_t("VIDA %d / %d" % [int(float(me.hp)), int(_pmaxhp())], Vector2(24, 96), 14, Color.WHITE)
+		_bar(24, 102, 266, 6, float(me.st), Color("5dafff"))
 		if int(me.it) != -1:
-			_t("Llevas: %s" % str(ITEMS[int(me.it)].name), Vector2(20, 94), 20, Color("ffe066"))
-	# dinero, carga, hora
-	_tr("$%d" % int(state.money), vp.x - 20.0, 40, 32, Color("ffd700"))
-	_tr("Carga en camión: $%d" % int(tk.cargo), vp.x - 20.0, 68, 20, Color("ffe066"))
+			_t("Llevas: %s" % str(ITEMS[int(me.it)].name), Vector2(24, 124), 18, Color("ffe066"))
+	var fr := float(tk.fuel) / float(tk.fmax)
+	var hr := float(tk.hp) / float(tk.hmax)
+	_t("GASOLINA %d / %d" % [int(float(tk.fuel)), int(float(tk.fmax))], Vector2(24, 146), 14, Color.WHITE)
+	_bar(24, 150, 266, 12, fr, Color("ff9a3c") if fr > 0.2 else Color("ff3b30"))
+	_t("CAMIÓN %d / %d" % [int(maxf(0.0, float(tk.hp))), int(float(tk.hmax))], Vector2(24, 172), 14, Color.WHITE)
+	_bar(24, 176, 266, 12, hr, Color("ff5d5d"))
+	# siguiente parada o Area 51
+	var ni := int(tk.cp) + 1
+	var next_txt := ""
+	if ni < TOWNS.size():
+		next_txt = "Siguiente: %s · %.1f mi" % [str(TOWNS[ni].name), maxf(0.0, (_tz(ni) - float(tk.z)) / UPM)]
+	else:
+		next_txt = "Área 51 · %.1f mi" % maxf(0.0, (GATE_Z - float(tk.z)) / UPM)
+	_t(next_txt, Vector2(24, 214), 15, Color("c8d8ff"))
+	# panel derecho: dinero, carga, hora y microfono
+	_panel(vp.x - 302.0, 40.0, 290.0, 128.0)
+	_tr("$%d" % int(state.money), vp.x - 24.0, 74, 32, Color("ffd700"))
+	_tr("Carga en camión: $%d" % int(tk.cargo), vp.x - 24.0, 100, 17, Color("ffe066"))
 	var hh := int(float(state.tod) * 24.0)
 	var mm := int(fposmod(float(state.tod) * 24.0, 1.0) * 60.0)
 	var night := 1.0 - _daylight()
-	_tr("%02d:%02d  %s" % [hh, mm, "NOCHE" if night > 0.6 else ("DÍA" if night < 0.3 else "ATARDECER")], vp.x - 20.0, 94, 20, Color("c8d8ff"))
-	_tr("MIC: %s" % ("ON" if mic_on else "OFF"), vp.x - 20.0, 118, 18, Color("6bff8a") if mic_on else Color("ff5d5d"))
-	# mensajes
+	var phase_txt := "NOCHE" if night > 0.6 else ("DÍA" if night < 0.3 else "ATARDECER")
+	_tr("%02d:%02d  %s" % [hh, mm, phase_txt], vp.x - 24.0, 124, 17, Color("c8d8ff"))
+	_tr("MIC: %s" % ("ON" if mic_on else "OFF"), vp.x - 24.0, 150, 15, Color("6bff8a") if mic_on else Color("ff5d5d"))
+	# mensajes centrales
 	if now < banner_until:
-		_tc(banner_text, 190, 36, Color("ffe066"))
+		_tc(banner_text, 246, 30, Color("ffe066"))
+	if storm > 0.0:
+		_tc("TORMENTA DE ARENA", 282, 18, Color("ffb35c"))
+	if int(state.boss) == 1:
+		for m in state.mons:
+			if int(m[M_T]) == 3 and float(m[M_HP]) > 0.0:
+				var bw := minf(600.0, vp.x - 40.0)
+				var bx := (vp.x - bw) * 0.5
+				_tc("JEFE DEL ÁREA 51", 300, 16, Color.WHITE)
+				_bar(bx, 306, bw, 14, float(m[M_HP]) / float(m[M_MHP]), Color("ff2fd0"))
+				break
 	if me != null and float(me.pr) > 0.0:
 		_bar(vp.x * 0.5 - 130.0, vp.y - 128.0, 260, 16, float(me.pr), Color("ffe066"))
 		_tc("BUSCANDO...", vp.y - 134.0, 18, Color.WHITE)
 	if me != null and me.dn:
 		hud.draw_rect(Rect2(Vector2.ZERO, vp), Color(0.1, 0.0, 0.0, 0.35))
 		_tc("ESTÁS CAÍDO", vp.y * 0.5, 60, Color("ff5d5d"))
+	# barra de ayuda contextual
+	hud.draw_rect(Rect2(0.0, vp.y - 58.0, vp.x, 44.0), Color(0, 0, 0, 0.45))
 	_tc(_ctx_hint(), vp.y - 40.0, 22, Color("e8eefc"))
 	if is_host and state.players.size() < 2:
 		var code := _room_code()
-		_t("Código de sala: %s" % (code if code != "" else "obteniendo IP pública..."), Vector2(20, vp.y - 14.0), 20, Color("aab2c0"))
+		_t("Código de sala: %s" % (code if code != "" else "obteniendo IP pública..."), Vector2(20, vp.y - 14.0), 18, Color("aab2c0"))
 	if mobile:
 		var lay := _layout()
 		var stick_pos := Vector2(170, vp.y - 160)
@@ -2480,7 +2822,7 @@ func _draw_hud() -> void:
 		var alabel: String = {"revive": "REVIVIR", "leave": "BAJAR", "sit": "SENTAR", "search": "BUSCAR", "repair": "REPARAR",
 			"pick": "AGARRAR", "drop": "SOLTAR"}.get(str(tg.k), "ACCIÓN")
 		var items := [[lay.act, 80.0, alabel], [lay.fire, 68.0, "DISPARO"], [lay.spr, 54.0, "CORRER"],
-			[lay.mic, 40.0, "MIC"], [lay.menu, 40.0, "MENÚ"]]
+			[lay.dodge, 50.0, "ESQUIVA"], [lay.mic, 40.0, "MIC"], [lay.menu, 40.0, "MENÚ"]]
 		if _shop_ok():
 			items.append([lay.shop, 40.0, "TIENDA"])
 		for b in items:
@@ -2495,63 +2837,91 @@ func _mkbtn(text: String, w: float, h: float, fs: int) -> Button:
 	b.add_theme_font_size_override("font_size", fs)
 	return b
 
+
+func _section(text: String) -> Label:
+	var l := Label.new()
+	l.text = text
+	l.add_theme_font_size_override("font_size", 20)
+	l.add_theme_color_override("font_color", Color("ffe066"))
+	return l
+
+func _sbtn(text: String, h: float, fs: int) -> Button:
+	var b := _mkbtn(text, 0, h, fs)
+	b.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	return b
+
 func _build_shop() -> void:
+	var wide := _vp().x >= 900.0
 	shop = CanvasLayer.new()
 	shop.layer = 2
 	add_child(shop)
 	var dim := ColorRect.new()
-	dim.color = Color(0, 0, 0, 0.62)
+	dim.color = Color(0, 0, 0, 0.66)
 	dim.set_anchors_preset(Control.PRESET_FULL_RECT)
 	shop.add_child(dim)
-	var center := CenterContainer.new()
-	center.set_anchors_preset(Control.PRESET_FULL_RECT)
-	shop.add_child(center)
+	var margin := MarginContainer.new()
+	margin.set_anchors_preset(Control.PRESET_FULL_RECT)
+	for side in ["left", "right", "top", "bottom"]:
+		margin.add_theme_constant_override("margin_" + side, 24)
+	shop.add_child(margin)
 	var panel := PanelContainer.new()
-	center.add_child(panel)
+	margin.add_child(panel)
+	var scroll := ScrollContainer.new()
+	scroll.horizontal_scroll_mode = ScrollContainer.SCROLL_MODE_DISABLED
+	panel.add_child(scroll)
 	var vb := VBoxContainer.new()
-	vb.custom_minimum_size = Vector2(1000, 0)
-	vb.add_theme_constant_override("separation", 7)
-	panel.add_child(vb)
+	vb.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	vb.add_theme_constant_override("separation", 10)
+	scroll.add_child(vb)
 	shop_title = Label.new()
 	shop_title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	shop_title.add_theme_font_size_override("font_size", 34)
 	vb.add_child(shop_title)
 	shop_info = Label.new()
 	shop_info.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-	shop_info.add_theme_font_size_override("font_size", 22)
+	shop_info.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	shop_info.add_theme_font_size_override("font_size", 20)
 	shop_info.add_theme_color_override("font_color", Color("ffe066"))
 	vb.add_child(shop_info)
-	var crow := HBoxContainer.new()
-	crow.add_theme_constant_override("separation", 8)
+	vb.add_child(_section("VENDER Y REPARAR"))
+	var arow := GridContainer.new()
+	arow.columns = 3 if wide else 1
+	arow.add_theme_constant_override("h_separation", 8)
+	arow.add_theme_constant_override("v_separation", 8)
+	vb.add_child(arow)
+	sell_btn = _sbtn("", 66, 18)
+	sell_btn.pressed.connect(_shop_send.bind("sell", ""))
+	arow.add_child(sell_btn)
+	fuel_btn = _sbtn("", 66, 18)
+	fuel_btn.pressed.connect(_shop_send.bind("fuel", ""))
+	arow.add_child(fuel_btn)
+	fix_btn = _sbtn("", 66, 18)
+	fix_btn.pressed.connect(_shop_send.bind("repair", ""))
+	arow.add_child(fix_btn)
+	vb.add_child(_section("CAMBIAR DE CLASE"))
+	var crow := GridContainer.new()
+	crow.columns = 2 if wide else 1
+	crow.add_theme_constant_override("h_separation", 8)
+	crow.add_theme_constant_override("v_separation", 8)
 	vb.add_child(crow)
 	for i in CLASSES.size():
-		var cb := _mkbtn("", 242, 62, 17)
+		var cb := _sbtn("", 66, 17)
 		cb.pressed.connect(_shop_send.bind("class", str(i)))
 		crow.add_child(cb)
 		class_btns.append(cb)
-	var arow := HBoxContainer.new()
-	arow.add_theme_constant_override("separation", 8)
-	vb.add_child(arow)
-	sell_btn = _mkbtn("", 326, 62, 19)
-	sell_btn.pressed.connect(_shop_send.bind("sell", ""))
-	arow.add_child(sell_btn)
-	fuel_btn = _mkbtn("", 326, 62, 19)
-	fuel_btn.pressed.connect(_shop_send.bind("fuel", ""))
-	arow.add_child(fuel_btn)
-	fix_btn = _mkbtn("", 326, 62, 19)
-	fix_btn.pressed.connect(_shop_send.bind("repair", ""))
-	arow.add_child(fix_btn)
+	vb.add_child(_section("MEJORAS"))
 	var grid := GridContainer.new()
-	grid.columns = 2
+	grid.columns = 2 if wide else 1
 	grid.add_theme_constant_override("h_separation", 8)
-	grid.add_theme_constant_override("v_separation", 7)
+	grid.add_theme_constant_override("v_separation", 8)
 	vb.add_child(grid)
 	for key in UP_KEYS:
-		var b := _mkbtn("", 496, 60, 18)
+		var b := _sbtn("", 66, 17)
 		b.pressed.connect(_shop_send.bind("buy", key))
 		grid.add_child(b)
 		up_btns[key] = b
-	var close := _mkbtn("CERRAR Y SEGUIR (B)", 0, 60, 24)
+	var close := _mkbtn("CERRAR Y SEGUIR (B)", 0, 60, 22)
+	close.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	close.pressed.connect(func(): shop_open = false)
 	vb.add_child(close)
 	shop.visible = false
@@ -2563,33 +2933,61 @@ func _refresh_shop() -> void:
 		return
 	var money := int(state.money)
 	var me = state.players.get(uid)
-	shop_title.text = "%s  ·  Milla %d" % [str(TOWNS[ti].name), int(TOWNS[ti].mile)]
 	var cargo := int(tk.cargo)
 	var pay := int(round(float(cargo) * float(TOWNS[ti].mult) * _sell_mult()))
-	shop_info.text = "Dinero: $%d      Carga en el camión: $%d (aquí pagan $%d)" % [money, cargo, pay]
+	shop_title.text = "%s  ·  Milla %d" % [str(TOWNS[ti].name), int(TOWNS[ti].mile)]
+	shop_info.text = "Dinero: $%d   ·   Carga: $%d   ·   Aquí pagan x%.2f" % [money, cargo, float(TOWNS[ti].mult)]
 	for i in class_btns.size():
 		var cb: Button = class_btns[i]
 		var cur: bool = me != null and int(me.cl) == i
-		cb.text = "%s%s\n%s" % [str(CLASSES[i].name), "  (ACTUAL)" if cur else "", str(CLASSES[i].desc)]
+		cb.text = "%s%s\n%s" % [str(CLASSES[i].name), "  · ACTUAL" if cur else "", str(CLASSES[i].desc)]
 		cb.disabled = cur
-	sell_btn.text = "VENDER CARGA\n+$%d" % pay
-	sell_btn.disabled = cargo <= 0
-	fuel_btn.text = "GASOLINA +25\n$60  (%d/%d)" % [int(float(tk.fuel)), int(float(tk.fmax))]
-	fuel_btn.disabled = money < 60 or float(tk.fuel) >= float(tk.fmax) - 1.0
+	# vender
+	if cargo <= 0:
+		sell_btn.text = "VENDER CARGA\nNo hay nada que vender"
+		sell_btn.disabled = true
+	else:
+		sell_btn.text = "VENDER CARGA\n+$%d" % pay
+		sell_btn.disabled = false
+	# gasolina
+	var fuel_now := int(float(tk.fuel))
+	var fuel_max := int(float(tk.fmax))
+	if float(tk.fuel) >= float(tk.fmax) - 1.0:
+		fuel_btn.text = "GASOLINA\nDepósito lleno (%d/%d)" % [fuel_now, fuel_max]
+		fuel_btn.disabled = true
+	elif money < 60:
+		fuel_btn.text = "GASOLINA +25\nTe faltan $%d (%d/%d)" % [60 - money, fuel_now, fuel_max]
+		fuel_btn.disabled = true
+	else:
+		fuel_btn.text = "GASOLINA +25\n$60 (%d/%d)" % [fuel_now, fuel_max]
+		fuel_btn.disabled = false
+	# reparar
 	var missing := float(tk.hmax) - float(tk.hp)
 	var price := maxi(10, int(missing * 1.2))
-	fix_btn.text = "REPARAR CAMIÓN\n$%d  (%d/%d)" % [price if missing >= 1.0 else 0, int(float(tk.hp)), int(float(tk.hmax))]
-	fix_btn.disabled = missing < 1.0 or money < price
+	var hp_txt := "(%d/%d)" % [int(maxf(0.0, float(tk.hp))), int(float(tk.hmax))]
+	if missing < 1.0:
+		fix_btn.text = "REPARAR CAMIÓN\nYa está intacto %s" % hp_txt
+		fix_btn.disabled = true
+	elif money < price:
+		fix_btn.text = "REPARAR CAMIÓN\nTe faltan $%d %s" % [price - money, hp_txt]
+		fix_btn.disabled = true
+	else:
+		fix_btn.text = "REPARAR CAMIÓN\n$%d %s" % [price, hp_txt]
+		fix_btn.disabled = false
+	# mejoras
 	for key in UP_KEYS:
 		var b: Button = up_btns[key]
 		var lv := _lv(key)
 		var u: Dictionary = UPS[key]
 		if lv >= int(u.maxlv):
-			b.text = "%s  [MÁX]\n%s" % [str(u.name), str(u.desc)]
+			b.text = "%s  [MÁXIMO]\n%s" % [str(u.name), str(u.desc)]
 			b.disabled = true
 		else:
 			var c := _cost(key)
-			b.text = "%s  Nv %d/%d  ·  $%d\n%s" % [str(u.name), lv, int(u.maxlv), c, str(u.desc)]
+			if money < c:
+				b.text = "%s  Nv %d/%d · $%d (te faltan $%d)\n%s" % [str(u.name), lv, int(u.maxlv), c, c - money, str(u.desc)]
+			else:
+				b.text = "%s  Nv %d/%d · $%d\n%s" % [str(u.name), lv, int(u.maxlv), c, str(u.desc)]
 			b.disabled = money < c
 
 # ---------- FIN DE PARTIDA / MENU DE SALA ----------
@@ -2669,7 +3067,7 @@ func _info_text() -> String:
 		s += "Jugadores conectados: %d / 4\n" % state.players.size()
 	else:
 		s += "Conectado a la partida del host.\n"
-	s += "\nPC: WASD mover · E acción · F o clic disparar · SHIFT correr · B tienda · M micrófono · flechas girar cámara\n"
+	s += "\nPC: WASD mover · E acción · F o clic disparar · SHIFT correr · Q esquivar · B tienda · M micrófono · clic der. girar cámara · rueda zoom · flechas girar/inclinar\n"
 	s += "Conducir: siéntate en la cabina (ACCIÓN), palanca arriba = acelerar, abajo = frenar."
 	return s
 
@@ -2679,6 +3077,13 @@ func _refresh_ui() -> void:
 	var me = state.players.get(uid)
 	if me != null and shop_open and not _shop_ok():
 		shop_open = false
+	var ti_now := _town_near(float(state.truck.z))
+	if ti_now < 0:
+		town_seen = -1
+	elif ti_now != town_seen:
+		town_seen = ti_now
+		banner_text = "Pueblo: pulsa B o TIENDA para vender, repostar y mejorar"
+		banner_until = _now() + 5.0
 	shop.visible = shop_open and _shop_ok()
 	if shop.visible:
 		_refresh_shop()
@@ -2710,6 +3115,14 @@ func _process(delta: float) -> void:
 			cam_yaw += 1.8 * delta
 		if _k(KEY_RIGHT):
 			cam_yaw -= 1.8 * delta
+		if _k(KEY_UP):
+			cam_pitch = clampf(cam_pitch + 1.0 * delta, CAM_PITCH_MIN, CAM_PITCH_MAX)
+		if _k(KEY_DOWN):
+			cam_pitch = clampf(cam_pitch - 1.0 * delta, CAM_PITCH_MIN, CAM_PITCH_MAX)
+		if _k(KEY_EQUAL) or _k(KEY_KP_ADD) or _k(KEY_PAGEUP):
+			_zoom(pow(0.6, delta))
+		if _k(KEY_MINUS) or _k(KEY_KP_SUBTRACT) or _k(KEY_PAGEDOWN):
+			_zoom(pow(1.0 / 0.6, delta))
 		_update_view(delta)
 	_update_env(delta)
 	_update_camera(delta)
