@@ -8,6 +8,7 @@ on:
 jobs:
   build-android:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     env:
       GODOT_VERSION: 4.3-stable
     steps:
@@ -60,37 +61,45 @@ jobs:
             echo 'export/android/debug_keystore_pass = "android"'
           } > $HOME/.config/godot/editor_settings-4.3.tres
 
-      - name: Habilitar ETC2/ASTC en project.godot
-        run: |
-          if ! grep -q "import_etc2_astc" project.godot; then
-            if grep -q '^\[rendering\]' project.godot; then
-              sed -i '/^\[rendering\]/a textures/vram_compression/import_etc2_astc=true' project.godot
-            else
-              printf '\n[rendering]\ntextures/vram_compression/import_etc2_astc=true\n' >> project.godot
-            fi
-          fi
-          sed -n '/^\[rendering\]/,$p' project.godot
-
       - name: Agregar keystore al preset Android
         run: |
           sed -i '/^\[preset\.1\.options\]/a keystore/debug="'"$HOME"'/debug.keystore"\nkeystore/debug_user="androiddebugkey"\nkeystore/debug_password="android"' export_presets.cfg
           sed -n '/^\[preset\.1\.options\]/,/^\[preset\.2\]/p' export_presets.cfg
 
-      - name: Revisar script (GDScript)
+      - name: Revisar script principal (GDScript)
         continue-on-error: true
         run: |
           $HOME/godot/godot-bin --headless --path . --check-only --script res://main.gd 2>&1 | tee check.log
           if grep -qE "SCRIPT ERROR|Parse Error" check.log; then
-            echo "::error::Hay errores en main.gd. Copia las lineas con SCRIPT ERROR de este paso."
+            echo "::error::Hay errores de sintaxis en main.gd"
             exit 1
           fi
+
+      - name: Importar proyecto
+        run: |
+          $HOME/godot/godot-bin --headless --path . --import || true
+
+      - name: Pruebas con bots (bloquean el APK si fallan)
+        run: |
+          $HOME/godot/godot-bin --headless --path . -s res://tests/bot_test.gd 2>&1 | tee tests.log
+          grep -E "^(PASS|FAIL|RESUMEN)" tests.log || true
+          if grep -q "^FAIL" tests.log; then
+            echo "::error::Hay pruebas FAIL. Revisa tests.log en Artifacts."
+            exit 1
+          fi
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: registros-pruebas
+          path: |
+            tests.log
+            check.log
 
       - name: Exportar APK
         run: |
           mkdir -p build/android
-          $HOME/godot/godot-bin --headless --import || true
-          $HOME/godot/godot-bin --headless --verbose --export-debug "Android" build/android/SalvagePanic.apk
-          ls -la build/android
+          $HOME/godot/godot-bin --headless --path . --verbose --export-debug "Android" build/android/SalvagePanic.apk
 
       - uses: actions/upload-artifact@v4
         with:
@@ -100,6 +109,7 @@ jobs:
   build-windows:
     runs-on: ubuntu-latest
     continue-on-error: true
+    timeout-minutes: 45
     env:
       GODOT_VERSION: 4.3-stable
     steps:
@@ -126,8 +136,8 @@ jobs:
       - name: Exportar Windows
         run: |
           mkdir -p build/windows
-          $HOME/godot/godot-bin --headless --import || true
-          $HOME/godot/godot-bin --headless --verbose --export-release "Windows" build/windows/SalvagePanic.exe
+          $HOME/godot/godot-bin --headless --path . --import || true
+          $HOME/godot/godot-bin --headless --path . --verbose --export-release "Windows" build/windows/SalvagePanic.exe
           ls -la build/windows
 
       - uses: actions/upload-artifact@v4
